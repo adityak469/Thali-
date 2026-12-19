@@ -48,24 +48,45 @@ const db=new Promise((res,rej)=>{const r=indexedDB.open('thali',2);r.onupgradene
 const tx=async(m,f,st='meals')=>{const d=await db;return new Promise((res,rej)=>{const t=d.transaction(st,m),q=f(t.objectStore(st));t.oncomplete=()=>res(q.result);t.onerror=()=>rej(t.error)})};
 const load=async()=>{S.meals=await tx('readonly',s=>s.getAll());S.qn=(await tx('readonly',s=>s.getAll(),'queue')).length;render()};
 /* image + Gemini */
-const shrink=(f,mx=896)=>new Promise((res,rej)=>{const i=new Image();i.onload=()=>{const k=Math.min(1,mx/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);URL.revokeObjectURL(i.src);res(c.toDataURL('image/jpeg',.8))};i.onerror=()=>rej(new Error('Could not read that image.'));i.src=URL.createObjectURL(f)});
+const shrink=(f,mx=768,q=.7)=>new Promise((res,rej)=>{const i=new Image();i.onload=()=>{const k=Math.min(1,mx/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);URL.revokeObjectURL(i.src);res(c.toDataURL('image/jpeg',q))};i.onerror=()=>rej(new Error('Could not read that image.'));i.src=URL.createObjectURL(f)});
 const norm=i=>({name:i.name||'',qty:i.quantity||i.qty||'',kcal:Math.round(+i.calories||+i.kcal||0),protein:+(+i.protein||0).toFixed(1),carbs:+(+i.carbs||0).toFixed(1),fat:+(+i.fat||0).toFixed(1),ing:Array.isArray(i.ingredients)?i.ingredients.join(', '):(i.ingredients||i.ing||'')});
 async function analyse(photo,note,custom){
- const ds=S.cfg.provider==='deepseek';if(!(ds?S.cfg.dkey:S.cfg.key))throw new Error('Add your '+(ds?'DeepSeek':'Gemini')+' API key in Settings first.');
+ const ds=S.cfg.provider==='deepseek';
+ if(!(ds?S.cfg.dkey:S.cfg.key))throw new Error('Add your '+(ds?'DeepSeek':'Gemini')+' API key in Settings first.');
  const cr=Object.entries(S.corr).slice(-15).map(([k,v])=>`${k}: ${v.qty}, ${v.kcal} kcal, P${v.protein} C${v.carbs} F${v.fat}`).join('; ');
  const p=`You are a nutrition estimator for Indian home-cooked food. ${photo?'Look at the photo and list every distinct dish on the plate.':'Estimate from the description below and list every distinct dish.'} For each give: name, quantity in household units with approximate grams (e.g. "1 katori (150 g)", "2 rotis (~80 g)"), calories (kcal), protein, carbs, fat in grams for that quantity, and likely ingredients. Assume typical Indian home cooking with moderate oil or ghee unless told otherwise. Be realistic about portion size. ${note?(photo?'User note: ':'Description: ')+note+'.':''}${cr?' The user has corrected these dishes before; use these values when a dish matches: '+cr+'.':''} Reply with JSON only: {"items":[{"name":"","quantity":"","calories":0,"protein":0,"carbs":0,"fat":0,"ingredients":[""]}]}`;
- const pr=custom||p,url=ds?'https://api.deepseek.com/chat/completions':`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.cfg.model)}:generateContent`,hd=ds?{'Content-Type':'application/json',Authorization:'Bearer '+S.cfg.dkey}:{'Content-Type':'application/json','x-goog-api-key':S.cfg.key},body=JSON.stringify(ds?{model:S.cfg.dmodel||'deepseek-flash',messages:[{role:'user',content:[{type:'text',text:pr},...(photo?[{type:'image_url',image_url:{url:photo}}]:[])]}],response_format:{type:'json_object'},temperature:.2}:{contents:[{parts:[{text:custom||p},...(photo?[{inline_data:{mime_type:'image/jpeg',data:photo.split(',')[1]}}]:[])]}],generationConfig:{responseMimeType:'application/json',temperature:.2}});
+ const pr=custom||p;
+ const hd=ds?{'Content-Type':'application/json',Authorization:'Bearer '+S.cfg.dkey}:{'Content-Type':'application/json','x-goog-api-key':S.cfg.key};
+ const fallback='gemini-3.5-flash-lite';
+ const models=ds?[S.cfg.dmodel||'deepseek-flash']:[S.cfg.model,...(S.cfg.model===fallback?[]:[fallback]),S.cfg.model];
+ const makeBody=m=>{
+  if(ds)return JSON.stringify({model:m,messages:[{role:'user',content:[{type:'text',text:pr},...(photo?[{type:'image_url',image_url:{url:photo}}]:[])]}],response_format:{type:'json_object'},temperature:.2});
+  const gc={responseMimeType:'application/json',temperature:.2,maxOutputTokens:1024};
+  if(/^gemini-[34]/i.test(m))gc.thinkingConfig={thinkingLevel:'low'};
+  else if(/^gemini-2\.5/i.test(m))gc.thinkingConfig={thinkingBudget:0};
+  return JSON.stringify({contents:[{parts:[{text:pr},...(photo?[{inline_data:{mime_type:'image/jpeg',data:photo.split(',')[1]}}]:[])]}],generationConfig:gc});
+ };
  let j,last;
- for(let n=1;n<=4;n++){let perm=false;
-  try{const ac=new AbortController(),to=setTimeout(()=>ac.abort(),30000);
-   const r=await fetch(url,{method:'POST',headers:hd,body,signal:ac.signal});clearTimeout(to);
+ for(let n=0;n<models.length;n++){
+  let perm=false,why='';
+  const m=models[n];
+  const url=ds?'https://api.deepseek.com/chat/completions':`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`;
+  try{
+   const ac=new AbortController(),to=setTimeout(()=>ac.abort(),20000);
+   const r=await fetch(url,{method:'POST',headers:hd,body:makeBody(m),signal:ac.signal});
+   clearTimeout(to);
    j=await r.json().catch(()=>({}));
    if(r.ok){last=null;break}
+   why=String(r.status);
    last=new Error((j.error&&j.error.message)||('Request failed ('+r.status+'). Check your key and model name in Settings.'));
    perm=![429,500,502,503,504].includes(r.status);
-  }catch(e){last=e.name==='AbortError'?new Error('Timed out. Check your connection and try again.'):e.message==='Failed to fetch'?new Error('Network problem. Check your connection and try again.'):e}
-  if(perm||n===4)throw last;
-  S.busy=`Busy, retrying (${n+1}/4)…`;render();await new Promise(r=>setTimeout(r,n*2500));
+  }catch(e){
+   why=e.name==='AbortError'?'timeout':'network';
+   last=e.name==='AbortError'?new Error('Timed out. Check your connection and try again.'):e.message==='Failed to fetch'?new Error('Network problem. Check your connection and try again.'):e;
+  }
+  if(perm||n===models.length-1)throw last;
+  S.busy=`Busy (${why}), trying ${models[n+1]} (${n+2}/${models.length})…`;render();
+  await new Promise(r=>setTimeout(r,(n+1)*1200));
  }
  const t=(ds?((j.choices||[])[0]?.message?.content||''):((j.candidates||[])[0]?.content?.parts||[]).map(x=>x.text||'').join('')).replace(/```json|```/g,'').trim();
  let o;try{o=JSON.parse(t)}catch(e){throw new Error('The AI reply was not readable. Try again.')}
@@ -202,7 +223,7 @@ function upd(){const t=tot([S.draft]);$('#tot').textContent=`Total: ${Math.round
 /* events */
 document.addEventListener('input',e=>{const t=e.target;if(t.dataset.f){const[n,k]=t.dataset.f.split('.');S.draft.items[+n][k]=t.value;if(k!=='name'&&k!=='ing'){delete S.draft.items[+n]._b;delete S.draft.items[+n]._m}upd()}else if(t.dataset.s)S[t.dataset.s]=t.value;else if(t.dataset.c)S.cfg[t.dataset.c]=t.value;else if(t.dataset.p){S.prod[t.dataset.p]=t.value;updP()}else if(t.dataset.pp){S.prod.per[t.dataset.pp]=t.value;updP()}else if(t.dataset.amt){S.amt=t.value;updP()}else if(t.dataset.hq!=null){S.q=t.value;$('#hl').innerHTML=hl()}});
 document.addEventListener('change',e=>{const t=e.target;if(t.id==='fcam'||t.id==='fgal')pick(t.files[0]);else if(t.id==='frest'){const f=t.files[0];t.value='';if(f)f.text().then(async x=>{try{alert('Restored. '+await mergeBk(JSON.parse(x))+' new meals added.')}catch(e){alert(e.message)}})}else if(t.dataset.ck)S.cfg[t.dataset.ck]=t.checked;else if(t.dataset.w){const v=parseFloat(t.value);if(v>0)S.logs.weight[S.day]=v;else delete S.logs.weight[S.day];SV('thali.logs',S.logs)}});
-async function pick(f){if(!f)return;S.busy=S.scan?'Reading the label…':'Reading your plate…';S.err='';render();try{const photo=await shrink(f,S.scan?1400:896);if(S.scan){S.scan=0;openProd(fromLabel(await analyse(photo,'',LP)),false);S.busy='';render();return}if(!navigator.onLine){await tx('readwrite',s=>s.put({id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,note:S.note,photo}),'queue');S.ok='You are offline. The photo is saved and will be analysed when you are back online.';S.busy='';S.view='today';await load();touch();return}const items=await analyse(photo,S.note);S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo,note:S.note,items};S.edit=false;S.view='review'}catch(e){S.err=e.message;S.view='add'}S.busy='';render()}
+async function pick(f){if(!f)return;S.busy=S.scan?'Reading the label…':'Reading your plate…';S.err='';render();try{const photo=await shrink(f,S.scan?1400:768,S.scan?.85:.7);if(S.scan){S.scan=0;openProd(fromLabel(await analyse(photo,'',LP)),false);S.busy='';render();return}if(!navigator.onLine){await tx('readwrite',s=>s.put({id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,note:S.note,photo}),'queue');S.ok='You are offline. The photo is saved and will be analysed when you are back online.';S.busy='';S.view='today';await load();touch();return}const items=await analyse(photo,S.note);S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo,note:S.note,items};S.edit=false;S.view='review'}catch(e){S.err=e.message;S.view='add'}S.busy='';render()}
 const blank=()=>({name:'',qty:'',kcal:'',protein:'',carbs:'',fat:'',ing:''});
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,d=b.dataset;S.ok='';
  if(a==='prev'||a==='next'){const x=new Date(S.day+'T12:00');x.setDate(x.getDate()+(a==='next'?1:-1));S.day=dk(x)}
