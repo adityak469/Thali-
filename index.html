@@ -29,6 +29,8 @@ label{font-size:12px;color:var(--mute);display:block}
 .busy{position:fixed;inset:0;background:#000a;color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;z-index:9}
 .thumb{width:100%;max-height:200px;object-fit:cover;border-radius:12px;margin-bottom:10px}
 .stack{display:grid;gap:8px}.empty{text-align:center;padding:36px 12px}
+.mini{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.rowb{display:flex;justify-content:space-between;align-items:center;gap:8px}.st{color:var(--s)}
 </style></head><body><main id="app"></main><div id="busy"></div>
 <script>
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -38,73 +40,207 @@ const hr=new Date().getHours(),defType=hr<11?'Breakfast':hr<16?'Lunch':hr<19?'Sn
 let cfg={key:'',model:'gemini-3.8-flash',kcal:2000,protein:100};
 try{Object.assign(cfg,JSON.parse(localStorage.getItem('thali.cfg')||'{}'))}catch(e){}
 const S={view:'today',day:dk(new Date()),meals:[],cfg,draft:null,edit:false,type:defType,note:'',err:'',busy:''};
+const LS=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}},SV=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+S.logs=LS('thali.logs',{water:{},weight:{}});S.corr=LS('thali.corr',{});S.range=7;S.prods=LS('thali.prod',{});S.scan=0;S.prod=null;S.unit='sv';S.amt='1';S.pe=false;
+const sig=x=>[x.name,x.qty,x.kcal,x.protein,x.carbs,x.fat].join('|'),sigM=m=>m.items.map(i=>String(i.name).toLowerCase()).sort().join('|');
 /* storage */
-const db=new Promise((res,rej)=>{const r=indexedDB.open('thali',1);r.onupgradeneeded=()=>r.result.createObjectStore('meals',{keyPath:'id'});r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
-const tx=async(m,f)=>{const d=await db;return new Promise((res,rej)=>{const t=d.transaction('meals',m),q=f(t.objectStore('meals'));t.oncomplete=()=>res(q.result);t.onerror=()=>rej(t.error)})};
-const load=async()=>{S.meals=await tx('readonly',s=>s.getAll());render()};
+const db=new Promise((res,rej)=>{const r=indexedDB.open('thali',2);r.onupgradeneeded=()=>{const d=r.result;if(!d.objectStoreNames.contains('meals'))d.createObjectStore('meals',{keyPath:'id'});if(!d.objectStoreNames.contains('queue'))d.createObjectStore('queue',{keyPath:'id'})};r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)});
+const tx=async(m,f,st='meals')=>{const d=await db;return new Promise((res,rej)=>{const t=d.transaction(st,m),q=f(t.objectStore(st));t.oncomplete=()=>res(q.result);t.onerror=()=>rej(t.error)})};
+const load=async()=>{S.meals=await tx('readonly',s=>s.getAll());S.qn=(await tx('readonly',s=>s.getAll(),'queue')).length;render()};
 /* image + Gemini */
-const shrink=f=>new Promise((res,rej)=>{const i=new Image();i.onload=()=>{const k=Math.min(1,896/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);URL.revokeObjectURL(i.src);res(c.toDataURL('image/jpeg',.8))};i.onerror=()=>rej(new Error('Could not read that image.'));i.src=URL.createObjectURL(f)});
+const shrink=(f,mx=896)=>new Promise((res,rej)=>{const i=new Image();i.onload=()=>{const k=Math.min(1,mx/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);URL.revokeObjectURL(i.src);res(c.toDataURL('image/jpeg',.8))};i.onerror=()=>rej(new Error('Could not read that image.'));i.src=URL.createObjectURL(f)});
 const norm=i=>({name:i.name||'',qty:i.quantity||i.qty||'',kcal:Math.round(+i.calories||+i.kcal||0),protein:+(+i.protein||0).toFixed(1),carbs:+(+i.carbs||0).toFixed(1),fat:+(+i.fat||0).toFixed(1),ing:Array.isArray(i.ingredients)?i.ingredients.join(', '):(i.ingredients||i.ing||'')});
-async function analyse(photo,note){
- if(!S.cfg.key)throw new Error('Add your Gemini API key in Settings first.');
- const p=`You are a nutrition estimator for Indian home-cooked food. Look at the photo and list every distinct dish on the plate. For each give: name, quantity in household units with approximate grams (e.g. "1 katori (150 g)", "2 rotis (~80 g)"), calories (kcal), protein, carbs, fat in grams for that quantity, and likely ingredients. Assume typical Indian home cooking with moderate oil or ghee unless told otherwise. Be realistic about portion size. ${note?'User note: '+note+'.':''} Reply with JSON only: {"items":[{"name":"","quantity":"","calories":0,"protein":0,"carbs":0,"fat":0,"ingredients":[""]}]}`;
- const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.cfg.model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':S.cfg.key},body:JSON.stringify({contents:[{parts:[{text:p},{inline_data:{mime_type:'image/jpeg',data:photo.split(',')[1]}}]}],generationConfig:{responseMimeType:'application/json',temperature:.2}})});
- const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error((j.error&&j.error.message)||('Request failed ('+r.status+'). Check your key and model name in Settings.'));
- const t=((j.candidates||[])[0]?.content?.parts||[]).map(x=>x.text||'').join('').replace(/```json|```/g,'').trim();
+async function analyse(photo,note,custom){
+ const ds=S.cfg.provider==='deepseek';if(!(ds?S.cfg.dkey:S.cfg.key))throw new Error('Add your '+(ds?'DeepSeek':'Gemini')+' API key in Settings first.');
+ const cr=Object.entries(S.corr).slice(-15).map(([k,v])=>`${k}: ${v.qty}, ${v.kcal} kcal, P${v.protein} C${v.carbs} F${v.fat}`).join('; ');
+ const p=`You are a nutrition estimator for Indian home-cooked food. ${photo?'Look at the photo and list every distinct dish on the plate.':'Estimate from the description below and list every distinct dish.'} For each give: name, quantity in household units with approximate grams (e.g. "1 katori (150 g)", "2 rotis (~80 g)"), calories (kcal), protein, carbs, fat in grams for that quantity, and likely ingredients. Assume typical Indian home cooking with moderate oil or ghee unless told otherwise. Be realistic about portion size. ${note?(photo?'User note: ':'Description: ')+note+'.':''}${cr?' The user has corrected these dishes before; use these values when a dish matches: '+cr+'.':''} Reply with JSON only: {"items":[{"name":"","quantity":"","calories":0,"protein":0,"carbs":0,"fat":0,"ingredients":[""]}]}`;
+ const pr=custom||p,url=ds?'https://api.deepseek.com/chat/completions':`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.cfg.model)}:generateContent`,hd=ds?{'Content-Type':'application/json',Authorization:'Bearer '+S.cfg.dkey}:{'Content-Type':'application/json','x-goog-api-key':S.cfg.key},body=JSON.stringify(ds?{model:S.cfg.dmodel||'deepseek-flash',messages:[{role:'user',content:[{type:'text',text:pr},...(photo?[{type:'image_url',image_url:{url:photo}}]:[])]}],response_format:{type:'json_object'},temperature:.2}:{contents:[{parts:[{text:custom||p},...(photo?[{inline_data:{mime_type:'image/jpeg',data:photo.split(',')[1]}}]:[])]}],generationConfig:{responseMimeType:'application/json',temperature:.2}});
+ let j,last;
+ for(let n=1;n<=4;n++){let perm=false;
+  try{const ac=new AbortController(),to=setTimeout(()=>ac.abort(),30000);
+   const r=await fetch(url,{method:'POST',headers:hd,body,signal:ac.signal});clearTimeout(to);
+   j=await r.json().catch(()=>({}));
+   if(r.ok){last=null;break}
+   last=new Error((j.error&&j.error.message)||('Request failed ('+r.status+'). Check your key and model name in Settings.'));
+   perm=![429,500,502,503,504].includes(r.status);
+  }catch(e){last=e.name==='AbortError'?new Error('Timed out. Check your connection and try again.'):e.message==='Failed to fetch'?new Error('Network problem. Check your connection and try again.'):e}
+  if(perm||n===4)throw last;
+  S.busy=`Busy, retrying (${n+1}/4)…`;render();await new Promise(r=>setTimeout(r,n*2500));
+ }
+ const t=(ds?((j.choices||[])[0]?.message?.content||''):((j.candidates||[])[0]?.content?.parts||[]).map(x=>x.text||'').join('')).replace(/```json|```/g,'').trim();
  let o;try{o=JSON.parse(t)}catch(e){throw new Error('The AI reply was not readable. Try again.')}
- const a=o.items||o;if(!Array.isArray(a)||!a.length)throw new Error('No food found in the photo. Try a closer shot or enter it manually.');
- return a.map(norm)}
+ if(custom)return o;const a=o.items||o;if(!Array.isArray(a)||!a.length)throw new Error('No food found in the photo. Try a closer shot or enter it manually.');
+ return a.map(i=>{const x=norm(i);x._o=sig(x);return x})}
+/* stage 2 helpers */
+const bars=(v,g,c)=>{const W=320,H=100,mx=Math.max(g*1.15,...v,1),w=W/v.length;return `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Bar chart">${v.map((y,i)=>`<rect x="${i*w+w*.15}" y="${H-y/mx*H}" width="${w*.7}" height="${y/mx*H}" rx="2" fill="${c}"/>`).join('')}<line x1="0" x2="${W}" y1="${H-g/mx*H}" y2="${H-g/mx*H}" stroke="var(--mute)" stroke-dasharray="4 3"/></svg>`};
+const lbl=d=>new Date(d+'T12:00').toLocaleDateString(undefined,{day:'numeric',month:'short'});
+function quick(){const seen=new Set(),ms=[...S.meals].sort((a,b)=>b.ts-a.ts),nw=m=>!seen.has(sigM(m))&&seen.add(sigM(m));
+ const fv=ms.filter(m=>m.fav).filter(nw),rc=ms.filter(nw).slice(0,6);
+ const row=(m,f)=>`<button class="card meal" data-a="relog" data-id="${m.id}">${m.photo?`<img src="${m.photo}" alt="">`:'<div class="ph"></div>'}<span><b>${f?'<span class="st">★</span> ':''}${esc(m.items.map(i=>i.name).join(', '))}</b><small>${Math.round(tot([m]).k)} kcal · ${Math.round(tot([m]).p)} g protein</small></span></button>`;
+ return (fv.length?'<h2>Favourites (tap to log again)</h2>'+fv.map(m=>row(m,1)).join(''):'')+(rc.length?'<h2>Recent (tap to log again)</h2>'+rc.map(m=>row(m,0)).join(''):'')}
+function learn(items){items.forEach(i=>{const n={...i,kcal:+i.kcal||0,protein:+i.protein||0,carbs:+i.carbs||0,fat:+i.fat||0};if(i._o&&(!i._m||i._m===1)&&n.name.trim()&&sig(n)!==i._o){const k=n.name.trim().toLowerCase();delete S.corr[k];S.corr[k]={qty:n.qty,kcal:n.kcal,protein:n.protein,carbs:n.carbs,fat:n.fat}}});const ks=Object.keys(S.corr);while(ks.length>30)delete S.corr[ks.shift()];SV('thali.corr',S.corr)}
+async function fromText(){const t=(S.note||'').trim();if(!t){S.err='Type or speak what you ate in the box first.';render();return}S.busy='Estimating…';S.err='';render();try{const items=await analyse(null,t);S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo:null,note:t,items};S.edit=false;S.view='review'}catch(e){S.err=e.message;S.view='add'}S.busy='';render()}
+function listen(){const R=window.SpeechRecognition||window.webkitSpeechRecognition;if(!R){S.err='Voice input is not supported in this browser.';render();return}const r=new R();r.lang='en-IN';r.onresult=e=>{S.note=(S.note?S.note+' ':'')+e.results[0][0].transcript;render()};r.onerror=e=>{S.err='Voice input failed: '+e.error;render()};r.start()}
+function stats(){
+ const N=S.range,G=S.cfg,days=[...Array(N)].map((_,i)=>{const x=new Date();x.setDate(x.getDate()-(N-1-i));return dk(x)});
+ const T=days.map(d=>{const ms=S.meals.filter(m=>m.day===d),t=tot(ms);let c=0,f=0;ms.forEach(m=>m.items.forEach(i=>{c+=+i.carbs||0;f+=+i.fat||0}));return{d,k:t.k,p:t.p,c,f,n:ms.length}});
+ const L=T.filter(x=>x.n),avg=k=>L.length?Math.round(L.reduce((a,x)=>a+x[k],0)/L.length):0,pg=L.filter(x=>x.p>=G.protein).length;
+ const so=[...L].sort((a,b)=>Math.abs(a.k-G.kcal)-Math.abs(b.k-G.kcal)),P=avg('p')*4,C=avg('c')*4,F=avg('f')*9,sm=P+C+F||1,pc=x=>Math.round(x/sm*100);
+ const freq=f=>{const m={};S.meals.filter(x=>days.includes(x.day)).forEach(x=>f(x).forEach(k=>{k=k.trim().toLowerCase();if(k)m[k]=(m[k]||0)+1}));return Object.entries(m).sort((a,b)=>b[1]-a[1]).slice(0,6)};
+ const lst=a=>a.length?a.map(([k,n])=>`<div class="rowb"><span>${esc(k)}</span><b>${n}×</b></div>`).join(''):'<span class="mute">Not enough data yet.</span>';
+ const wd=days.filter(d=>S.logs.weight[d]),ws=wd.map(d=>+S.logs.weight[d]);
+ const lab=N<=7?`<div style="display:grid;grid-template-columns:repeat(7,1fr);text-align:center;font-size:11px;color:var(--mute)">${days.map(d=>`<span>${new Date(d+'T12:00').toLocaleDateString(undefined,{weekday:'narrow'})}</span>`).join('')}</div>`:'';
+ let wt='';if(ws.length>1){const lo=Math.min(...ws),hi=Math.max(...ws),r=hi-lo||1;wt=`<h2>Weight</h2><div class="card"><svg viewBox="0 0 320 80" width="100%" role="img" aria-label="Weight trend"><polyline fill="none" stroke="var(--g)" stroke-width="3" points="${ws.map((w,i)=>`${i/(ws.length-1)*320},${75-(w-lo)/r*70}`).join(' ')}"/></svg><small class="mute">${ws[0]} → ${ws.at(-1)} kg (${lbl(wd[0])} to ${lbl(wd.at(-1))})</small></div>`}
+ return `<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>Insights</h1><span style="width:44px"></span></div>
+ <div class="chips"><button class="chip ${N===7?'on':''}" data-a="range" data-r="7">7 days</button><button class="chip ${N===30?'on':''}" data-a="range" data-r="30">30 days</button></div>
+ ${L.length?`<div class="card"><b>${avg('k')} kcal</b> a day · <b>${avg('p')} g</b> protein<br><small class="mute">Protein goal met on ${pg} of ${L.length} logged days.${L.length>1?` Closest to calorie goal: ${lbl(so[0].d)} (${Math.round(so[0].k)}). Furthest: ${lbl(so.at(-1).d)} (${Math.round(so.at(-1).k)}).`:''}</small></div>
+ <h2>Calories per day</h2><div class="card">${bars(T.map(x=>x.k),G.kcal,'var(--g)')}${lab}</div>
+ <h2>Protein per day</h2><div class="card">${bars(T.map(x=>x.p),G.protein,'var(--s)')}${lab}</div>
+ <h2>Average day: where calories come from</h2><div class="card"><div style="display:flex;height:12px;border-radius:6px;overflow:hidden"><i style="width:${pc(P)}%;background:var(--g)"></i><i style="width:${pc(C)}%;background:var(--s)"></i><i style="flex:1;background:var(--r)"></i></div><small class="mute">Protein ${pc(P)}% (${avg('p')} g) · Carbs ${pc(C)}% (${avg('c')} g) · Fat ${100-pc(P)-pc(C)}% (${avg('f')} g)</small></div>
+ <h2>Most eaten dishes</h2><div class="card stack">${lst(freq(m=>m.items.map(i=>i.name)))}</div>
+ <h2>Most used ingredients</h2><div class="card stack">${lst(freq(m=>m.items.flatMap(i=>String(i.ing||'').split(','))))}</div>`:'<div class="empty mute">Log a few meals to see trends here.</div>'}${wt}`}
+/* stage 3: packaged food */
+const LP=`Read the nutrition facts table on this packaged-food label photo (Indian FSSAI or other format, English or Hindi). Reply with JSON only: {"name":"product name if visible, else empty","serving_g":number or null (serving size in g or ml),"per100":{"kcal":n,"protein":n,"carbs":n,"sugar":n,"fat":n,"sat":n,"trans":n,"fibre":n,"sodium_mg":n} or null if there is no per-100 column,"per_serving":{same keys} or null if there is no per-serving column,"ingredients":"ingredient list text, else empty"}. Use null for any value not printed; never guess. Convert kJ to kcal (divide by 4.184). If only salt is printed, sodium_mg = salt g x 400.`;
+const PF=[['kcal','kcal'],['protein','Protein g'],['carbs','Carbs g'],['sugar','Sugars g'],['fat','Fat g'],['sat','Sat. fat g'],['trans','Trans fat g'],['fibre','Fibre g'],['sodium','Sodium mg']];
+function fromLabel(o){if(!o||(!o.per100&&!o.per_serving))throw new Error('Could not find a nutrition table in that photo. Retake it closer and flat, or enter the values manually.');
+ const sv=+o.serving_g||0,a=o.per100,b=o.per_serving,per={};
+ PF.forEach(([k])=>{const j=k==='sodium'?'sodium_mg':k;let v=a&&a[j]!=null?+a[j]:null;if(v==null&&b&&b[j]!=null&&sv)v=+b[j]/sv*100;per[k]=v==null||isNaN(v)?'':+v.toFixed(1)});
+ return{name:o.name||'',serving:sv||'',per,ing:o.ingredients||''}}
+function openProd(p,ex){S.prod={id:p.id,name:p.name||'',serving:p.serving||'',per:{...p.per},ing:p.ing||''};PF.forEach(([k])=>{if(S.prod.per[k]==null)S.prod.per[k]=''});S.pe=ex;S.unit=S.prod.serving?'sv':'g';S.amt=S.prod.serving?'1':'100';S.view='prod'}
+function saveProd(){const p=S.prod;if(!p.id)p.id=crypto.randomUUID();S.prods[p.id]={id:p.id,name:p.name.trim(),serving:+p.serving||'',per:Object.fromEntries(Object.entries(p.per).map(([k,v])=>[k,v===''?'':+v])),ing:p.ing};SV('thali.prod',S.prods)}
+const grams=()=>{const a=+S.amt||0;return S.unit==='g'?a:a*(+S.prod.serving||0)};
+function pw(){const p=S.prod,n=k=>+p.per[k]||0,x=4*n('protein')+4*n('carbs')+9*n('fat'),w=[],f=[];
+ if(n('kcal')&&x&&Math.abs(n('kcal')-x)/Math.max(n('kcal'),x)>.2)w.push(`Calories (${n('kcal')}) don't match the macros, which add up to about ${Math.round(x)}. Check the numbers against the pack.`);
+ if(n('sugar')>22.5)f.push('High sugar');if(n('sat')>5)f.push('High saturated fat');if(n('sodium')>600)f.push('High sodium');if(n('trans')>.5)f.push('Contains trans fat');
+ return w.map(t=>`<div class="err">${esc(t)}</div>`).join('')+(f.length?`<div class="chips">${f.map(t=>`<span class="chip on" style="background:var(--r);border-color:var(--r);color:var(--fg)">${t}</span>`).join('')}</div><small class="mute">Flags use rough per-100 g limits.</small>`:'')}
+function pt(){if(S.unit==='sv'&&!+S.prod.serving)return 'Enter the serving size in grams to log by servings.';const g=grams(),k=g/100,p=S.prod.per,n=x=>((+p[x]||0)*k).toFixed(1);return `${Math.round(g)} g → ${Math.round(+p.kcal*k||0)} kcal · ${n('protein')} g protein · ${n('carbs')} g carbs · ${n('fat')} g fat`}
+function updP(){$('#pw').innerHTML=pw();$('#pt').textContent=pt()}
+const plib=()=>{const a=Object.values(S.prods);return a.length?'<h2>Packaged foods (tap to log)</h2>'+a.map(p=>`<button class="card meal" data-a="popen" data-id="${p.id}"><span><b>${esc(p.name)}</b><small>${p.per.kcal||0} kcal per 100 g${p.serving?' · serving '+p.serving+' g':''}</small></span></button>`).join(''):''};
+function prod(){const p=S.prod;return `<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>Packaged food</h1><span style="width:44px"></span></div>
+ <p class="mute" style="margin:10px 0 0">Check these against the pack. All values are per 100 g.</p>
+ <label style="margin-top:8px">Product name<input data-p="name" value="${esc(p.name)}" placeholder="e.g. Marie biscuits"></label>
+ <label style="margin-top:8px">Serving size (g)<input inputmode="decimal" data-p="serving" value="${esc(p.serving)}"></label>
+ <div class="g4" style="grid-template-columns:repeat(3,1fr);margin-top:8px">${PF.map(([k,l])=>`<label>${l}<input inputmode="decimal" data-pp="${k}" value="${esc(p.per[k])}"></label>`).join('')}</div>
+ <label>Ingredients<textarea rows="2" data-p="ing">${esc(p.ing)}</textarea></label>
+ <div id="pw" style="margin-top:8px">${pw()}</div>
+ <h2>How much did you eat?</h2><div class="row"><input inputmode="decimal" data-amt="1" value="${esc(S.amt)}" aria-label="Amount"><button class="chip ${S.unit==='sv'?'on':''}" data-a="unit" data-u="sv">servings</button><button class="chip ${S.unit==='g'?'on':''}" data-a="unit" data-u="g">grams</button></div>
+ <div class="chips">${TYPES.map(t=>`<button class="chip ${S.type===t?'on':''}" data-a="type" data-t="${t}">${t}</button>`).join('')}</div>
+ <p id="pt" style="font-weight:600">${pt()}</p>
+ <div class="stack"><button class="btn" data-a="plog">Log this</button><button class="btn alt" data-a="psave">Save to library only</button>${S.pe?'<button class="btn del" data-a="pdel">Delete from library</button>':''}</div>`}
+/* stage 4 */
+const saveCfg=()=>localStorage.setItem('thali.cfg',JSON.stringify(S.cfg));
+let tok=null,tokExp=0;const FN='Thali backup.json';
+const loadGIS=()=>new Promise((res,rej)=>{if(window.google&&google.accounts)return res();const e=document.createElement('script');e.src='https://accounts.google.com/gsi/client';e.onload=res;e.onerror=()=>rej(new Error('Could not load Google sign-in. Check your connection.'));document.head.appendChild(e)});
+async function gtoken(inter){if(tok&&Date.now()<tokExp)return tok;if(!S.cfg.cid)throw new Error('Add your Google client ID in Settings first.');await loadGIS();
+ return new Promise((res,rej)=>{google.accounts.oauth2.initTokenClient({client_id:S.cfg.cid.trim(),scope:'https://www.googleapis.com/auth/drive.file',prompt:inter?'':'none',callback:r=>{if(r.error)return rej(new Error(r.error_description||r.error));tok=r.access_token;tokExp=Date.now()+(r.expires_in-60)*1000;res(tok)},error_callback:e=>rej(new Error(e.message||e.type||'Google sign-in was cancelled'))}).requestAccessToken()})}
+async function dapi(u,o,inter){const t=await gtoken(inter);const r=await fetch(u,{...o,headers:{...(o&&o.headers),Authorization:'Bearer '+t}});if(!r.ok){if(r.status===401)tok=null;const j=await r.json().catch(()=>({}));throw new Error((j.error&&j.error.message)||'Drive error '+r.status)}return r}
+async function findBk(inter){const r=await dapi('https://www.googleapis.com/drive/v3/files?fields=files(id,modifiedTime)&orderBy=modifiedTime%20desc&q='+encodeURIComponent(`name='${FN}' and trashed=false`),{},inter);return (await r.json()).files[0]||null}
+async function bkData(){const meals=(await tx('readonly',s=>s.getAll())).map(({photo,...m})=>m),{key,dkey,cid,...cfg}=S.cfg;return{app:'thali',v:1,saved:new Date().toISOString(),meals,logs:S.logs,corr:S.corr,prods:S.prods,cfg}}
+async function driveBackup(inter){const body=JSON.stringify(await bkData()),f=await findBk(inter);
+ if(f)await dapi(`https://www.googleapis.com/upload/drive/v3/files/${f.id}?uploadType=media`,{method:'PATCH',headers:{'Content-Type':'application/json'},body},inter);
+ else{const b='thali'+Date.now();await dapi('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body:`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({name:FN})}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${b}--`},inter)}
+ S.cfg.lastBk=Date.now();S.cfg.dirty=false;saveCfg()}
+async function mergeBk(o){if(!o||o.app!=='thali')throw new Error('That is not a Thali backup.');const have=new Set((await tx('readonly',s=>s.getAll())).map(m=>m.id));let n=0;for(const m of o.meals||[])if(!have.has(m.id)){await tx('readwrite',s=>s.put(m));n++}
+ for(const k of['water','weight'])S.logs[k]={...(o.logs&&o.logs[k]),...S.logs[k]};S.corr={...o.corr,...S.corr};S.prods={...o.prods,...S.prods};SV('thali.logs',S.logs);SV('thali.corr',S.corr);SV('thali.prod',S.prods);await load();return n}
+function touch(){S.cfg.dirty=true;saveCfg();if(S.cfg.cid&&tok&&Date.now()<tokExp)driveBackup(false).then(render).catch(render);else render()}
+function csv(){const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"',r=[['date','meal','dish','quantity','kcal','protein_g','carbs_g','fat_g','ingredients','source']];[...S.meals].sort((a,b)=>a.ts-b.ts).forEach(m=>m.items.forEach(i=>r.push([m.day,m.type,i.name,i.qty,i.kcal,i.protein,i.carbs,i.fat,i.ing,i.src||'home'])));return r.map(x=>x.map(q).join(',')).join('\n')}
+function dl(n,t,ty){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:ty}));a.download=n;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000)}
+async function runQueue(){if(!navigator.onLine||!(S.cfg.provider==='deepseek'?S.cfg.dkey:S.cfg.key))return;const q=await tx('readonly',s=>s.getAll(),'queue');let n=0;
+ for(const e of q){try{const items=await analyse(e.photo,e.note);await tx('readwrite',s=>s.put({id:e.id,day:e.day,ts:e.ts,type:e.type,photo:S.cfg.photos===false?null:e.photo,note:e.note,items}));await tx('readwrite',s=>s.delete(e.id),'queue');n++}catch(x){break}}
+ if(n){S.ok=n+' queued photo'+(n>1?'s':'')+' analysed. Open them in the log to check the estimates.';touch()}await load()}
+function banners(){let h='';const H=new Date().getHours();
+ if(S.ok)h+=`<div class="card">${esc(S.ok)}</div>`;
+ if(S.qn)h+=`<div class="card rowb"><span>${S.qn} photo${S.qn>1?'s':''} waiting to be analysed</span><button class="mini" data-a="runq">Analyse now</button></div>`;
+ if(S.cfg.cid&&S.cfg.dirty)h+=`<div class="card rowb"><span>Backup pending</span><button class="mini" data-a="bknow">Back up now</button></div>`;
+ if(S.day===dk(new Date())){const has=t=>S.meals.some(m=>m.day===S.day&&m.type===t),x=[['Dinner',21],['Lunch',15],['Breakfast',11]].find(([t,hh])=>H>=hh&&!has(t));if(x)h+=`<div class="card mute">Nothing logged for ${x[0].toLowerCase()} yet.</div>`}
+ return h}
+const hl=()=>{const q=(S.q||'').toLowerCase().trim(),ms=[...S.meals].sort((a,b)=>b.ts-a.ts).filter(m=>!q||m.type.toLowerCase().includes(q)||m.items.some(i=>(i.name+' '+(i.ing||'')).toLowerCase().includes(q))).slice(0,80);let d='';
+ return ms.length?ms.map(m=>{const h=m.day!==d?(d=m.day,`<h2>${lbl(m.day)}</h2>`):'';return h+`<button class="card meal" data-a="open" data-id="${m.id}">${m.photo?`<img src="${m.photo}" alt="">`:'<div class="ph"></div>'}<span><b>${esc(m.items.map(i=>i.name).join(', '))}</b><small>${m.type} · ${Math.round(tot([m]).k)} kcal</small></span></button>`}).join(''):'<div class="empty mute">No meals found.</div>'};
+const hist=()=>`<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>History</h1><span style="width:44px"></span></div><input data-hq="1" value="${esc(S.q||'')}" placeholder="Search dishes or ingredients" style="margin:10px 0"><div id="hl">${hl()}</div>`;
 /* views */
 const tot=ms=>ms.reduce((a,m)=>{m.items.forEach(i=>{a.k+=+i.kcal||0;a.p+=+i.protein||0});return a},{k:0,p:0});
 function today(){
  const ms=S.meals.filter(m=>m.day===S.day).sort((a,b)=>a.ts-b.ts),t=tot(ms),{kcal,protein}=S.cfg,R=50,C=2*Math.PI*R,over=t.k>kcal;
  const isToday=S.day===dk(new Date()),lbl=isToday?'Today':new Date(S.day+'T12:00').toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'});
  const groups=TYPES.map(ty=>{const g=ms.filter(m=>m.type===ty);return g.length?`<h2>${ty}</h2>`+g.map(m=>`<button class="card meal" data-a="open" data-id="${m.id}">${m.photo?`<img src="${m.photo}" alt="">`:'<div class="ph"></div>'}<span><b>${esc(m.items.map(i=>i.name).join(', ')||'Meal')}</b><small>${Math.round(tot([m]).k)} kcal · ${Math.round(tot([m]).p)} g protein</small></span></button>`).join(''):''}).join('');
- return `<div class="top"><button class="ic" data-a="prev" aria-label="Previous day">‹</button><h1>${lbl}</h1><span class="row"><button class="ic" data-a="next" aria-label="Next day" ${isToday?'disabled':''}>›</button><button class="ic" data-a="settings" aria-label="Settings">⚙</button></span></div>
- <div class="card sum" style="margin-top:12px"><svg width="120" height="120" viewBox="0 0 120 120"><circle cx="60" cy="60" r="${R}" fill="none" stroke="var(--line)" stroke-width="10"/><circle cx="60" cy="60" r="${R}" fill="none" stroke="${over?'var(--r)':'var(--g)'}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${C*Math.min(1,t.k/kcal)} ${C}" transform="rotate(-90 60 60)"/><text x="60" y="58" text-anchor="middle" font-size="24" font-weight="700" fill="var(--ink)">${Math.round(t.k)}</text><text x="60" y="76" text-anchor="middle" font-size="11" fill="var(--mute)">of ${kcal} kcal</text></svg>
+ return `<div class="top"><button class="ic" data-a="prev" aria-label="Previous day">‹</button><h1>${lbl}</h1><span class="row"><button class="ic" data-a="next" aria-label="Next day" ${isToday?'disabled':''}>›</button></span></div><div class="chips"><button class="chip" data-a="stats">📊 Insights</button><button class="chip" data-a="hist">🔍 History</button><button class="chip" data-a="settings">⚙ Settings</button></div>
+ ${banners()}<div class="card sum" style="margin-top:12px"><svg width="120" height="120" viewBox="0 0 120 120"><circle cx="60" cy="60" r="${R}" fill="none" stroke="var(--line)" stroke-width="10"/><circle cx="60" cy="60" r="${R}" fill="none" stroke="${over?'var(--r)':'var(--g)'}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${C*Math.min(1,t.k/kcal)} ${C}" transform="rotate(-90 60 60)"/><text x="60" y="58" text-anchor="middle" font-size="24" font-weight="700" fill="var(--ink)">${Math.round(t.k)}</text><text x="60" y="76" text-anchor="middle" font-size="11" fill="var(--mute)">of ${kcal} kcal</text></svg>
  <div style="flex:1"><b>${Math.round(t.p)} g</b> protein <span class="mute">of ${protein} g</span><div class="bar"><i style="width:${Math.min(100,t.p/protein*100)}%"></i></div></div></div>
+ <div class="card two"><div><label>Water</label><div class="rowb"><b>${S.logs.water[S.day]||0} ml</b><span><button class="mini" data-a="waterdn" aria-label="Remove 250 ml">−</button> <button class="mini" data-a="water">+250</button></span></div></div><div><label>Weight (kg)</label><input inputmode="decimal" data-w="1" value="${S.logs.weight[S.day]??''}" placeholder="Not logged" style="margin-top:2px;padding:6px"></div></div>
  ${groups||`<div class="empty mute">Nothing logged yet.<br>Tap + and photograph your plate.</div>`}
  <button class="fab" data-a="add" aria-label="Add meal">+</button>`}
 function add(){return `<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>Add meal</h1><span style="width:44px"></span></div>${S.err?`<div class="err">${esc(S.err)}${/Settings/.test(S.err)?' <button data-a="settings"><u>Open settings</u></button>':''}</div>`:''}
  <h2>Meal</h2><div class="chips">${TYPES.map(t=>`<button class="chip ${S.type===t?'on':''}" data-a="type" data-t="${t}">${t}</button>`).join('')}</div>
- <h2>Note for the AI (optional)</h2><textarea rows="2" data-s="note" placeholder="e.g. cooked with 1 tsp oil, restaurant style">${esc(S.note)}</textarea>
- <div class="stack" style="margin-top:14px"><button class="btn" data-a="cam">Take photo</button><button class="btn alt" data-a="gal">Choose from gallery</button><button class="btn alt" data-a="manual">Enter manually</button></div>
+ <div class="rowb"><h2>Note, or describe your meal</h2><button class="mini" data-a="mic">🎤 Speak</button></div><textarea rows="2" data-s="note" placeholder="Photo note: cooked with 1 tsp oil. Or describe: 2 roti, rajma, curd">${esc(S.note)}</textarea>
+ <div class="stack" style="margin-top:14px"><button class="btn" data-a="cam">Take photo</button><button class="btn alt" data-a="gal">Choose from gallery</button><button class="btn alt" data-a="lab">Scan nutrition label</button><button class="btn alt" data-a="txt">Estimate from text</button><button class="btn alt" data-a="manual">Enter manually</button><button class="btn alt" data-a="pman">Enter packaged food manually</button></div>${quick()}${plib()}
  <input type="file" id="fcam" accept="image/*" capture="environment" hidden><input type="file" id="fgal" accept="image/*" hidden>`}
 const itemH=(it,n)=>`<div class="card"><div class="row"><input data-f="${n}.name" value="${esc(it.name)}" placeholder="Dish name" aria-label="Dish name"><button class="x" data-a="rm" data-n="${n}" aria-label="Remove item">✕</button></div>
- <input data-f="${n}.qty" value="${esc(it.qty)}" placeholder="Quantity, e.g. 1 katori (150 g)" aria-label="Quantity">
+ <input data-f="${n}.qty" value="${esc(it.qty)}" placeholder="Quantity, e.g. 1 katori (150 g)" aria-label="Quantity"><div class="chips" style="margin:2px 0">${[.5,1,1.5,2].map(m=>`<button class="chip ${(it._m||1)===m?'on':''}" data-a="mul" data-n="${n}" data-m="${m}">${m}×</button>`).join('')}</div>
  <div class="g4">${[['kcal','kcal'],['protein','Protein g'],['carbs','Carbs g'],['fat','Fat g']].map(([k,l])=>`<label>${l}<input inputmode="decimal" data-f="${n}.${k}" value="${esc(it[k])}"></label>`).join('')}</div>
  <input data-f="${n}.ing" value="${esc(it.ing)}" placeholder="Ingredients, comma separated" aria-label="Ingredients"></div>`;
 function review(){const d=S.draft;return `<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>${S.edit?'Edit meal':'Check estimate'}</h1><span style="width:44px"></span></div>
  ${d.photo?`<img class="thumb" src="${d.photo}" alt="Your meal" style="margin-top:10px">`:''}<p class="mute" style="margin:4px 0 10px">Photo estimates are rough, often off by 20–40%. Fix anything that looks wrong.</p>
- <div class="chips">${TYPES.map(t=>`<button class="chip ${d.type===t?'on':''}" data-a="dtype" data-t="${t}">${t}</button>`).join('')}</div>
+ <div class="chips">${TYPES.map(t=>`<button class="chip ${d.type===t?'on':''}" data-a="dtype" data-t="${t}">${t}</button>`).join('')}<button class="chip ${d.fav?'on':''}" data-a="fav">★ Favourite</button></div>
  ${d.items.map(itemH).join('')}<button class="btn alt" data-a="more">Add item</button>
  <p id="tot" style="font-weight:600"></p><div class="stack"><button class="btn" data-a="save">Save meal</button>${S.edit?'<button class="btn del" data-a="del">Delete meal</button>':''}</div>`}
 function settings(){const c=S.cfg;return `<div class="top"><button class="ic" data-a="home" aria-label="Back">‹</button><h1>Settings</h1><span style="width:44px"></span></div>
  <h2>Gemini API key</h2><input type="password" data-c="key" value="${esc(c.key)}" autocomplete="off" placeholder="Paste key"><p class="mute">Get a free key at aistudio.google.com/apikey. It stays on this phone only.</p>
  <h2>Model name</h2><input data-c="model" value="${esc(c.model)}"><p class="mute">If requests fail with “model not found”, enter a current Gemini Flash model name from AI Studio.</p>
  <h2>Daily goals</h2><div class="g4" style="grid-template-columns:1fr 1fr"><label>Calories (kcal)<input inputmode="numeric" data-c="kcal" value="${c.kcal}"></label><label>Protein (g)<input inputmode="numeric" data-c="protein" value="${c.protein}"></label></div>
+<h2>AI provider</h2><select data-c="provider"><option value="gemini" ${c.provider!=='deepseek'?'selected':''}>Gemini (free tier)</option><option value="deepseek" ${c.provider==='deepseek'?'selected':''}>DeepSeek (paid, experimental)</option></select>
+ <label style="margin-top:8px">DeepSeek API key<input type="password" data-c="dkey" value="${esc(c.dkey||'')}" autocomplete="off"></label><label style="margin-top:8px">DeepSeek model<input data-c="dmodel" value="${esc(c.dmodel||'deepseek-flash')}"></label>
+ <h2>Photos</h2><label class="row" style="font-size:16px;color:var(--ink)"><input type="checkbox" data-ck="photos" ${c.photos===false?'':'checked'} style="width:auto;margin:0"> Keep meal photos on this phone</label>
+ <h2>Backup and export</h2><label>Google OAuth client ID<input data-c="cid" value="${esc(c.cid||'')}" placeholder="…apps.googleusercontent.com" autocomplete="off"></label>
+ <p class="mute">Last Drive backup: ${c.lastBk?new Date(c.lastBk).toLocaleString():'never'}. Backups hold your meals, goals, corrections, products, water and weight. They do not include photos or your API keys.</p>
+ <div class="stack"><button class="btn alt" data-a="bkup">Back up to Google Drive</button><button class="btn alt" data-a="rest">Restore from Google Drive</button><button class="btn alt" data-a="csv">Export meals as CSV</button><button class="btn alt" data-a="bkfile">Save backup file</button><button class="btn alt" data-a="rfile">Restore from backup file</button></div><input type="file" id="frest" accept=".json,application/json" hidden>
+ <details style="margin-top:10px"><summary>How to set up Google Drive</summary><ol class="mute"><li>Open console.cloud.google.com and create a project.</li><li>Enable the Google Drive API for it.</li><li>Set up the OAuth consent screen as External and add your own Google account as a test user.</li><li>Create an OAuth client ID of type Web application.</li><li>Under Authorized JavaScript origins add <b>${esc(location.origin)}</b></li><li>Paste the client ID above, tap Save settings, then Back up.</li></ol><p class="mute">Menu names in Google's console change now and then. While the app is in testing mode, Google may ask you to sign in again about once a week.</p></details>
+ <p class="mute">Reminders: Thali shows a banner when a meal is missing. For phone alarms, set a repeating alarm in your clock app.</p>
+ <h2>Saved corrections</h2>${Object.entries(S.corr).map(([k,v])=>`<div class="card rowb"><span>${esc(k)}<br><small class="mute">${esc(v.qty)} · ${v.kcal} kcal</small></span><button class="x" data-a="rmcorr" data-k="${esc(k)}" aria-label="Forget">✕</button></div>`).join('')||'<p class="mute">None yet. When you fix a photo estimate and save, it is remembered here and used next time.</p>'}
  <button class="btn" data-a="savecfg" style="margin-top:14px">Save settings</button>`}
-function render(){const v=S.view;$('#app').innerHTML=v==='add'?add():v==='review'?review():v==='settings'?settings():today();$('#busy').innerHTML=S.busy?`<div class="busy">${esc(S.busy)}</div>`:'';if(v==='review')upd()}
+function render(){const v=S.view;$('#app').innerHTML=v==='add'?add():v==='review'?review():v==='settings'?settings():v==='stats'?stats():v==='prod'?prod():v==='hist'?hist():today();$('#busy').innerHTML=S.busy?`<div class="busy">${esc(S.busy)}</div>`:'';if(v==='review')upd()}
 function upd(){const t=tot([S.draft]);$('#tot').textContent=`Total: ${Math.round(t.k)} kcal · ${Math.round(t.p)} g protein`}
 /* events */
-document.addEventListener('input',e=>{const t=e.target;if(t.dataset.f){const[n,k]=t.dataset.f.split('.');S.draft.items[+n][k]=t.value;upd()}else if(t.dataset.s)S[t.dataset.s]=t.value;else if(t.dataset.c)S.cfg[t.dataset.c]=t.value});
-document.addEventListener('change',e=>{if(e.target.id==='fcam'||e.target.id==='fgal')pick(e.target.files[0])});
-async function pick(f){if(!f)return;S.busy='Reading your plate…';S.err='';render();try{const photo=await shrink(f),items=await analyse(photo,S.note);S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo,note:S.note,items};S.edit=false;S.view='review'}catch(e){S.err=e.message;S.view='add'}S.busy='';render()}
+document.addEventListener('input',e=>{const t=e.target;if(t.dataset.f){const[n,k]=t.dataset.f.split('.');S.draft.items[+n][k]=t.value;if(k!=='name'&&k!=='ing'){delete S.draft.items[+n]._b;delete S.draft.items[+n]._m}upd()}else if(t.dataset.s)S[t.dataset.s]=t.value;else if(t.dataset.c)S.cfg[t.dataset.c]=t.value;else if(t.dataset.p){S.prod[t.dataset.p]=t.value;updP()}else if(t.dataset.pp){S.prod.per[t.dataset.pp]=t.value;updP()}else if(t.dataset.amt){S.amt=t.value;updP()}else if(t.dataset.hq!=null){S.q=t.value;$('#hl').innerHTML=hl()}});
+document.addEventListener('change',e=>{const t=e.target;if(t.id==='fcam'||t.id==='fgal')pick(t.files[0]);else if(t.id==='frest'){const f=t.files[0];t.value='';if(f)f.text().then(async x=>{try{alert('Restored. '+await mergeBk(JSON.parse(x))+' new meals added.')}catch(e){alert(e.message)}})}else if(t.dataset.ck)S.cfg[t.dataset.ck]=t.checked;else if(t.dataset.w){const v=parseFloat(t.value);if(v>0)S.logs.weight[S.day]=v;else delete S.logs.weight[S.day];SV('thali.logs',S.logs)}});
+async function pick(f){if(!f)return;S.busy=S.scan?'Reading the label…':'Reading your plate…';S.err='';render();try{const photo=await shrink(f,S.scan?1400:896);if(S.scan){S.scan=0;openProd(fromLabel(await analyse(photo,'',LP)),false);S.busy='';render();return}if(!navigator.onLine){await tx('readwrite',s=>s.put({id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,note:S.note,photo}),'queue');S.ok='You are offline. The photo is saved and will be analysed when you are back online.';S.busy='';S.view='today';await load();touch();return}const items=await analyse(photo,S.note);S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo,note:S.note,items};S.edit=false;S.view='review'}catch(e){S.err=e.message;S.view='add'}S.busy='';render()}
 const blank=()=>({name:'',qty:'',kcal:'',protein:'',carbs:'',fat:'',ing:''});
-document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,d=b.dataset;
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,d=b.dataset;S.ok='';
  if(a==='prev'||a==='next'){const x=new Date(S.day+'T12:00');x.setDate(x.getDate()+(a==='next'?1:-1));S.day=dk(x)}
  else if(a==='home'){S.view='today';S.err=''}else if(a==='settings'){S.view='settings'}
  else if(a==='add'){S.view='add';S.err='';S.note='';S.type=defType}
  else if(a==='type')S.type=d.t;else if(a==='dtype')S.draft.type=d.t;
- else if(a==='cam'){$('#fcam').click();return}else if(a==='gal'){$('#fgal').click();return}
+ else if(a==='cam'){S.scan=0;$('#fcam').click();return}else if(a==='gal'){S.scan=0;$('#fgal').click();return}else if(a==='lab'){S.scan=1;$('#fgal').click();return}
  else if(a==='manual'){S.draft={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo:null,note:S.note,items:[blank()]};S.edit=false;S.view='review'}
+ else if(a==='stats')S.view='stats';else if(a==='range')S.range=+d.r;
+ else if(a==='water'||a==='waterdn'){const w=S.logs.water;w[S.day]=Math.max(0,(w[S.day]||0)+(a==='water'?250:-250));SV('thali.logs',S.logs)}
+ else if(a==='txt'){fromText();return}else if(a==='mic'){listen();return}
+ else if(a==='fav')S.draft.fav=!S.draft.fav;
+ else if(a==='rmcorr'){delete S.corr[d.k];SV('thali.corr',S.corr)}
+ else if(a==='mul'){const it=S.draft.items[+d.n],m=+d.m;if(!it._b)it._b={qty:it.qty,kcal:+it.kcal||0,protein:+it.protein||0,carbs:+it.carbs||0,fat:+it.fat||0};const b=it._b;it._m=m;it.qty=m===1?b.qty:m+'× '+b.qty;it.kcal=Math.round(b.kcal*m);it.protein=+(b.protein*m).toFixed(1);it.carbs=+(b.carbs*m).toFixed(1);it.fat=+(b.fat*m).toFixed(1)}
+ else if(a==='relog'){const c=structuredClone(S.meals.find(m=>m.id===d.id));c.id=crypto.randomUUID();c.day=S.day;c.ts=Date.now();c.type=S.type;c.fav=false;await tx('readwrite',s=>s.put(c));S.view='today';await load();touch();return}
+ else if(a==='hist'){S.view='hist';S.q=''}
+ else if(a==='runq'){S.busy='Analysing queued photos…';render();await runQueue();S.busy=''}
+ else if(a==='bkup'||a==='bknow'){saveCfg();S.busy='Backing up to Drive…';render();try{await driveBackup(true);if(a==='bkup')alert('Backed up to Google Drive.');else S.ok='Backed up to Google Drive.'}catch(e){alert(e.message)}S.busy=''}
+ else if(a==='rest'){saveCfg();S.busy='Restoring…';render();try{const f=await findBk(true);if(!f)throw new Error('No Thali backup found in your Drive.');const o=await (await dapi(`https://www.googleapis.com/drive/v3/files/${f.id}?alt=media`,{},true)).json();alert('Restored. '+await mergeBk(o)+' new meals added.')}catch(e){alert(e.message)}S.busy=''}
+ else if(a==='csv')dl('thali-meals-'+dk(new Date())+'.csv','\ufeff'+csv(),'text/csv');
+ else if(a==='bkfile')dl('thali-backup-'+dk(new Date())+'.json',JSON.stringify(await bkData()),'application/json');
+ else if(a==='rfile'){$('#frest').click();return}
+ else if(a==='pman')openProd({name:'',serving:'',per:{},ing:''},false);
+ else if(a==='popen')openProd(S.prods[d.id],true);
+ else if(a==='unit'){S.unit=d.u;S.amt=d.u==='g'?'100':'1'}
+ else if(a==='psave'){if(!S.prod.name.trim()){alert('Add a product name.');return}saveProd();S.view='today'}
+ else if(a==='pdel'){if(!confirm('Delete this product?'))return;delete S.prods[S.prod.id];SV('thali.prod',S.prods);S.view='add'}
+ else if(a==='plog'){const p=S.prod,g=grams();if(!p.name.trim()){alert('Add a product name.');return}if(!(g>0)){alert('Enter how much you ate.');return}saveProd();const k=g/100,r=(x,n=0)=>+((+p.per[x]||0)*k).toFixed(n);
+  const m={id:crypto.randomUUID(),day:S.day,ts:Date.now(),type:S.type,photo:null,note:'',items:[{name:p.name.trim(),qty:S.unit==='g'?Math.round(g)+' g':S.amt+' × serving ('+Math.round(g)+' g)',kcal:r('kcal'),protein:r('protein',1),carbs:r('carbs',1),fat:r('fat',1),ing:p.ing||'',src:'pack'}]};
+  await tx('readwrite',s=>s.put(m));S.view='today';await load();touch();return}
  else if(a==='more')S.draft.items.push(blank());else if(a==='rm')S.draft.items.splice(+d.n,1);
  else if(a==='open'){S.draft=structuredClone(S.meals.find(m=>m.id===d.id));S.edit=true;S.view='review'}
- else if(a==='save'){const m=S.draft;m.items=m.items.filter(i=>i.name.trim()||+i.kcal).map(i=>({...i,kcal:+i.kcal||0,protein:+i.protein||0,carbs:+i.carbs||0,fat:+i.fat||0}));if(!m.items.length){alert('Add at least one item.');return}await tx('readwrite',s=>s.put(m));S.day=m.day;S.view='today';await load();return}
- else if(a==='del'){if(!confirm('Delete this meal?'))return;await tx('readwrite',s=>s.delete(S.draft.id));S.view='today';await load();return}
+ else if(a==='save'){const m=S.draft;m.items=m.items.filter(i=>i.name.trim()||+i.kcal);if(!S.edit)learn(m.items);if(S.cfg.photos===false)m.photo=null;m.items=m.items.map(({_b,_m,_o,...i})=>({...i,kcal:+i.kcal||0,protein:+i.protein||0,carbs:+i.carbs||0,fat:+i.fat||0}));if(!m.items.length){alert('Add at least one item.');return}await tx('readwrite',s=>s.put(m));S.day=m.day;S.view='today';await load();touch();return}
+ else if(a==='del'){if(!confirm('Delete this meal?'))return;await tx('readwrite',s=>s.delete(S.draft.id));S.view='today';await load();touch();return}
  else if(a==='savecfg'){const c=S.cfg;c.kcal=+c.kcal||2000;c.protein=+c.protein||100;c.key=c.key.trim();c.model=c.model.trim()||'gemini-3.8-flash';localStorage.setItem('thali.cfg',JSON.stringify(c));S.view='today'}
  if(S.draft&&S.draft.items&&!S.draft.items.length)S.draft.items.push(blank());render()});
 if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
-load();
+window.addEventListener('online',()=>runQueue());
+if(new URLSearchParams(location.search).get('add')){S.view='add';S.note=''}
+load().then(()=>{runQueue();if(S.cfg.cid)loadGIS().then(()=>gtoken(false)).then(()=>{if(S.cfg.dirty)driveBackup(false).then(render)}).catch(()=>{})});
 </script></body></html>
